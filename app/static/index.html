@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Dashboard de Empaque</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@picocss/pico@2.0.6/css/pico.min.css" />
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+  <style>
+    body { background: #fff7f0; color: #2f2a28; }
+    header { background: #f3d2b9; padding: 1rem; border-radius: 0.5rem; }
+    nav ul { display: flex; gap: 0.5rem; }
+    nav a { padding: 0.5rem 1rem; border-radius: 0.4rem; }
+    .tab-active { background: #e89f71; color: #fff; }
+    #video-container { display: flex; gap: 1rem; align-items: flex-start; }
+    #video-container img { max-width: 100%; border: 4px solid #f3d2b9; border-radius: 0.4rem; }
+    .card { background: #fff; padding: 1rem; border-radius: 0.5rem; box-shadow: 0 2px 6px rgba(0,0,0,0.06); }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 1rem; }
+    .hidden { display: none; }
+    .badge { background: #e89f71; color: #fff; padding: 0.2rem 0.5rem; border-radius: 0.3rem; }
+  </style>
+</head>
+<body>
+  <main class="container">
+    <header>
+      <h1>Dashboard de Empaque</h1>
+      <p>Control de códigos QR 1-20 en Raspberry Pi 5</p>
+    </header>
+
+    <section id="login-panel" class="card">
+      <h3>Acceso</h3>
+      <form id="login-form">
+        <label>Usuario<input type="text" id="username" required /></label>
+        <label>Clave<input type="password" id="password" required /></label>
+        <button type="submit">Ingresar</button>
+        <p id="login-error" style="color: #d00;"></p>
+      </form>
+    </section>
+
+    <nav class="hidden" id="tabs">
+      <ul>
+        <li><a href="#" data-tab="dashboard" class="tab-active">Dashboard</a></li>
+        <li><a href="#" data-tab="camera">Cámara</a></li>
+        <li><a href="#" data-tab="csv">CSV</a></li>
+        <li><a href="#" data-tab="workers">Empacadores</a></li>
+        <li><a href="#" data-tab="roi">ROI</a></li>
+      </ul>
+    </nav>
+
+    <section id="dashboard" class="tab card">
+      <div id="video-container">
+        <div>
+          <h4>Vista de cámara</h4>
+          <img id="video-stream" alt="stream" />
+        </div>
+        <div class="card">
+          <h4>Resumen diario</h4>
+          <p>Total detectados: <span id="total-count" class="badge">0</span></p>
+          <canvas id="bar-chart" height="200"></canvas>
+        </div>
+      </div>
+    </section>
+
+    <section id="camera" class="tab card hidden">
+      <h4>Ajustes de cámara</h4>
+      <form id="camera-form" class="grid"></form>
+      <button id="save-camera">Guardar ajustes</button>
+    </section>
+
+    <section id="csv" class="tab card hidden">
+      <h4>Descargas CSV</h4>
+      <p>Selecciona la fecha para descargar el historial.</p>
+      <select id="csv-dates"></select>
+      <button id="download-csv">Descargar</button>
+    </section>
+
+    <section id="workers" class="tab card hidden">
+      <h4>Asignar empacadores</h4>
+      <div id="workers-form" class="grid"></div>
+      <button id="save-workers">Guardar asignaciones</button>
+    </section>
+
+    <section id="roi" class="tab card hidden">
+      <h4>Región de interés (0-1)</h4>
+      <div class="grid">
+        <label>X<input type="number" id="roi-x" min="0" max="1" step="0.01"></label>
+        <label>Y<input type="number" id="roi-y" min="0" max="1" step="0.01"></label>
+        <label>Ancho<input type="number" id="roi-w" min="0.1" max="1" step="0.01"></label>
+        <label>Alto<input type="number" id="roi-h" min="0.1" max="1" step="0.01"></label>
+      </div>
+      <button id="save-roi">Guardar ROI</button>
+    </section>
+  </main>
+
+  <script>
+    const tokenKey = 'qr_token';
+    const videoEl = document.getElementById('video-stream');
+    const tabs = document.querySelectorAll('nav a');
+    const tabContainer = document.getElementById('tabs');
+    const loginPanel = document.getElementById('login-panel');
+
+    function selectTab(tabName) {
+      document.querySelectorAll('.tab').forEach(el => el.classList.add('hidden'));
+      document.getElementById(tabName).classList.remove('hidden');
+      tabs.forEach(t => t.classList.toggle('tab-active', t.dataset.tab === tabName));
+    }
+
+    tabs.forEach(t => t.addEventListener('click', e => { e.preventDefault(); selectTab(t.dataset.tab); }));
+
+    const barCtx = document.getElementById('bar-chart');
+    const barChart = new Chart(barCtx, {
+      type: 'bar',
+      data: { labels: [], datasets: [{ label: 'Cajas por empacador', data: [], backgroundColor: '#e89f71' }]},
+      options: { plugins: { legend: { display: false }}, scales: { y: { beginAtZero: true } } }
+    });
+
+    function authHeaders() {
+      const token = localStorage.getItem(tokenKey);
+      return token ? { 'Authorization': `Bearer ${token}` } : {};
+    }
+
+    async function login(event) {
+      event.preventDefault();
+      const username = document.getElementById('username').value;
+      const password = document.getElementById('password').value;
+      const res = await fetch('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, password }) });
+      if (!res.ok) { document.getElementById('login-error').textContent = 'Credenciales incorrectas'; return; }
+      const data = await res.json();
+      localStorage.setItem(tokenKey, data.token);
+      loginPanel.classList.add('hidden');
+      tabContainer.classList.remove('hidden');
+      startDashboard();
+    }
+
+    document.getElementById('login-form').addEventListener('submit', login);
+
+    async function fetchDashboard() {
+      const res = await fetch('/api/dashboard', { headers: authHeaders() });
+      if (!res.ok) return;
+      const { counts, total } = await res.json();
+      document.getElementById('total-count').textContent = total;
+      barChart.data.labels = Object.keys(counts);
+      barChart.data.datasets[0].data = Object.values(counts);
+      barChart.update();
+    }
+
+    async function fetchPackers() {
+      const res = await fetch('/api/packers', { headers: authHeaders() });
+      if (!res.ok) return;
+      const data = await res.json();
+      const container = document.getElementById('workers-form');
+      container.innerHTML = '';
+      Object.entries(data).forEach(([qr, name]) => {
+        const div = document.createElement('div');
+        div.innerHTML = `<label>QR ${qr}<input type="text" value="${name}" data-qr="${qr}" /></label>`;
+        container.appendChild(div);
+      });
+    }
+
+    async function fetchCamera() {
+      const res = await fetch('/api/camera', { headers: authHeaders() });
+      if (!res.ok) return;
+      const data = await res.json();
+      const fields = ['device_index','brightness','contrast','saturation','sharpness','exposure'];
+      const form = document.getElementById('camera-form');
+      form.innerHTML = '';
+      fields.forEach(key => {
+        const div = document.createElement('div');
+        div.innerHTML = `<label>${key}<input type="number" step="0.01" value="${data[key]}" data-field="${key}" /></label>`;
+        form.appendChild(div);
+      });
+    }
+
+    async function fetchROI() {
+      const res = await fetch('/api/roi', { headers: authHeaders() });
+      if (!res.ok) return;
+      const data = await res.json();
+      document.getElementById('roi-x').value = data.x;
+      document.getElementById('roi-y').value = data.y;
+      document.getElementById('roi-w').value = data.width;
+      document.getElementById('roi-h').value = data.height;
+    }
+
+    async function fetchExports() {
+      const res = await fetch('/api/exports', { headers: authHeaders() });
+      if (!res.ok) return;
+      const dates = await res.json();
+      const select = document.getElementById('csv-dates');
+      select.innerHTML = '';
+      dates.forEach(d => { const opt = document.createElement('option'); opt.value = d; opt.textContent = d; select.appendChild(opt); });
+    }
+
+    document.getElementById('save-workers').addEventListener('click', async () => {
+      const payload = {};
+      document.querySelectorAll('#workers-form input').forEach(input => { payload[input.dataset.qr] = input.value; });
+      await fetch('/api/packers', { method: 'PUT', headers: { ...authHeaders(), 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      alert('Asignaciones guardadas');
+    });
+
+    document.getElementById('save-camera').addEventListener('click', async () => {
+      const payload = {};
+      document.querySelectorAll('#camera-form input').forEach(input => { payload[input.dataset.field] = parseFloat(input.value); });
+      await fetch('/api/camera', { method: 'PUT', headers: { ...authHeaders(), 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      alert('Ajustes de cámara guardados');
+    });
+
+    document.getElementById('save-roi').addEventListener('click', async () => {
+      const payload = {
+        x: parseFloat(document.getElementById('roi-x').value),
+        y: parseFloat(document.getElementById('roi-y').value),
+        width: parseFloat(document.getElementById('roi-w').value),
+        height: parseFloat(document.getElementById('roi-h').value),
+      };
+      await fetch('/api/roi', { method: 'PUT', headers: { ...authHeaders(), 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      alert('ROI actualizado');
+    });
+
+    document.getElementById('download-csv').addEventListener('click', async () => {
+      const date = document.getElementById('csv-dates').value;
+      const res = await fetch(`/api/export/${date}`, { headers: authHeaders() });
+      if (!res.ok) { alert('No se pudo descargar'); return; }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `detecciones-${date}.csv`;
+      a.click();
+    });
+
+    function startDashboard() {
+      videoEl.src = '/api/video';
+      fetchPackers();
+      fetchCamera();
+      fetchROI();
+      fetchExports();
+      fetchDashboard();
+      setInterval(fetchDashboard, 3000);
+    }
+
+    const savedToken = localStorage.getItem(tokenKey);
+    if (savedToken) {
+      loginPanel.classList.add('hidden');
+      tabContainer.classList.remove('hidden');
+      startDashboard();
+    }
+  </script>
+</body>
+</html>
